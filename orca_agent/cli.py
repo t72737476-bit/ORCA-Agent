@@ -17,11 +17,48 @@ from .context import repo_map
 from .engine import Engine
 from .input_editor import InputEditor
 from .logo import LOGO_PAIRS, init_logo_pairs, logo_block_lines, logo_lines
+from .markdown_render import render_markdown
 from .security import check_command, resolve_in_project
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 (C_ACCENT, C_BUILD, C_PLAN, C_DIM, C_USER, C_AI, C_ERR, C_OK,
  C_BADGE_B, C_BADGE_P) = range(1, 11)
+
+# Warna syntax highlighting: style -> (fg 256, bg 256)
+CODE_COLORS = {
+    "code": (252, 236),        # teks code di latar gelap
+    "keyword": (141, 236),     # ungu
+    "string": (114, 236),      # hijau
+    "number": (215, 236),      # oranye
+    "comment": (245, 236),     # abu redup
+    "func": (81, 236),         # cyan
+    "type": (221, 236),        # kuning
+    "decorator": (215, 236),
+    "code_border": (44, -1),   # bingkai teal
+    "inline_code": (215, 236), # `code` di tengah teks
+    "bold": (231, -1),
+    "heading": (81, -1),
+}
+CODE_PAIRS = {}
+
+
+def init_code_pairs():
+    if curses.COLORS < 256:
+        return
+    n = 60
+    for style, (fg, bg) in CODE_COLORS.items():
+        curses.init_pair(n, fg, bg)
+        CODE_PAIRS[style] = n
+        n += 1
+
+
+def style_attr(style, fallback=0):
+    if style in CODE_PAIRS:
+        attr = curses.color_pair(CODE_PAIRS[style])
+        if style in ("bold", "heading"):
+            attr |= curses.A_BOLD
+        return attr
+    return fallback
 
 
 class OrcaUI:
@@ -167,6 +204,34 @@ class OrcaUI:
             "diff_del": ("  ", curses.color_pair(C_ERR)),
         }
         for kind, text in self.messages:
+            if kind == "ai":
+                body_w = max(16, w - 4)
+                first = True
+                for mkind, runs in render_markdown(text, body_w):
+                    prefix = "● " if first else "  "
+                    p_attr = curses.color_pair(C_AI) if first else 0
+                    first = False
+                    if mkind == "code":
+                        seg = [("│ ", style_attr("code_border"))] + [
+                            (t, style_attr(st, curses.color_pair(C_USER)))
+                            for t, st in runs]
+                        # latar gelap memenuhi lebar blok code
+                        used = 2 + sum(len(t) for t, _ in runs)
+                        if used < body_w:
+                            seg.append((" " * (body_w - used),
+                                        style_attr("code")))
+                        lines.append((prefix, p_attr, seg, 0))
+                    elif mkind in ("code_head", "code_foot"):
+                        seg = [(t, style_attr(st)) for t, st in runs]
+                        lines.append((prefix, p_attr, seg, 0))
+                    elif mkind == "blank":
+                        lines.append(("", 0, "", 0))
+                    else:
+                        seg = [(t, style_attr(st, curses.color_pair(C_USER)))
+                               for t, st in runs]
+                        lines.append((prefix, p_attr, seg, 0))
+                lines.append(("", 0, "", 0))
+                continue
             prefix, attr = styles.get(kind, ("  ", 0))
             body_attr = curses.color_pair(C_USER) if kind == "ai" else attr
             body_w = max(10, w - len(prefix) - 2)
@@ -748,6 +813,7 @@ def main(stdscr=None):
             curses.init_pair(C_BADGE_B, curses.COLOR_BLACK, curses.COLOR_GREEN)
             curses.init_pair(C_BADGE_P, curses.COLOR_BLACK, curses.COLOR_YELLOW)
             init_logo_pairs()
+            init_code_pairs()
         os.write(1, b"\x1b[?2004h")   # bracketed paste on
         try:
             OrcaUI(scr).run()

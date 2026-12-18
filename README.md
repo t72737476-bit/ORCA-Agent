@@ -32,7 +32,7 @@ kompatibel dengan OpenAI.
   .
 ```
 
-> **Status saat ini: v1.0.2 — versi kompleks.** Mesin agent,
+> **Status saat ini: v1.0.3 — versi kompleks.** Mesin agent,
 > `orca-setup` web localhost, tool bawaan, keamanan berlapis,
 > paste multi-baris, dan installer satu perintah sudah jadi.
 
@@ -107,6 +107,10 @@ untuk mengedit API key, base URL, dan model.
   baris baru, Enter kirim. Scroll layar (swipe/panah/PgUp/PgDn)
   menggeser chat, bukan memanggil command lama; history pesan
   dengan `Ctrl+P`/`Ctrl+N`.
+- **Code berwarna terpisah dari teks** — blok code berbingkai
+  dengan label bahasa dan syntax highlighting (keyword, string,
+  komentar, angka, fungsi), inline `code`, **bold**, dan heading
+  ikut berwarna, seperti Claude Code.
 - **UI responsif untuk HP** — logo orca berwarna yang mengecil
   mengikuti layar, layout stabil saat font Termux
   diperbesar/diperkecil atau layar diputar, menu `/` yang bisa
