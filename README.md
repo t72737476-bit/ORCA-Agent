@@ -32,22 +32,32 @@ kompatibel dengan OpenAI.
   .
 ```
 
-> **Status saat ini: UI prototype v0.3-ui.** Tampilan terminalnya
-> sudah jadi dan bisa dicoba (logo ASCII/blok berwarna, menu
-> perintah `/`, mode plan/build, prompt izin edit, token
-> real-time, layout responsif). Mesin AI dan `orca-setup` sedang
-> dibangun — jawaban di versi ini masih simulasi.
+> **Status saat ini: v1.0.0 — versi kompleks.** Mesin agent,
+> `orca-setup` web localhost, tool bawaan, keamanan berlapis,
+> paste multi-baris, dan installer satu perintah sudah jadi.
 
 ## Cara install
 
-Di Termux:
+Di Termux, satu perintah:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/t72737476-bit/ORCA-Agent/main/orca.sh | bash
+```
+
+Lalu setup sekali dan jalankan:
+
+```bash
+orca-setup
+orca
+```
+
+Cara lain dari clone:
 
 ```bash
 pkg update && pkg install git python -y
 git clone https://github.com/t72737476-bit/ORCA-Agent.git
 cd ORCA-Agent
 bash orca.sh
-orca
 ```
 
 Alurnya: **install → `orca-setup` → `orca`**. Setup hanya sekali;
@@ -55,17 +65,13 @@ setelah terinstall dan ter-setup, seterusnya cukup jalankan
 `orca`. Install/setup ulang hanya kalau mau update atau ganti
 API key/model.
 
-Update ke versi terbaru:
+Update ke versi terbaru: jalankan lagi perintah curl install di
+atas (atau `git pull && bash orca.sh` dari clone). Konfigurasi
+API key tidak hilang.
 
-```bash
-cd ORCA-Agent
-git pull
-bash orca.sh
-```
+### Setup API key
 
-### Setup API key (segera)
-
-`orca-setup` akan membuka halaman web localhost di browser HP
+`orca-setup` membuka halaman web localhost di browser HP
 dengan kolom **API key**, **base URL**, dan **ID model**, tombol
 **Detect model** untuk mengambil daftar model dari provider, dan
 tombol **Simpan**. Setelah simpan, kembali ke Termux dan jalankan
@@ -94,6 +100,11 @@ untuk mengedit API key, base URL, dan model.
   dibaca AI di awal setiap chat, ditambah aturan keras di kode:
   izin sebelum edit/perintah berbahaya, daftar perintah
   terlarang, batas folder proyek, sensor rahasia.
+- **Paste dan hapus teks di blok pesan** — paste multi-baris
+  tidak langsung terkirim, blok pesan membesar mengikuti isi.
+  Hapus dengan Backspace/Delete, `Ctrl+W` hapus kata, `Ctrl+U`
+  hapus sampai awal, `Ctrl+K` hapus sampai akhir, `Alt+Enter`
+  baris baru, Enter kirim.
 - **UI responsif untuk HP** — logo orca berwarna yang mengecil
   mengikuti layar, layout stabil saat font Termux
   diperbesar/diperkecil atau layar diputar, menu `/` yang bisa
@@ -154,13 +165,39 @@ rapi, provider bebas, dan hemat token.
 
 - [x] UI terminal: logo berwarna, menu `/`, mode plan/build,
       izin edit + diff, token real-time, layout responsif
-- [ ] `orca-setup` web localhost (API key, base URL, detect model)
-- [ ] Mesin agent: tool calling OpenAI-compatible
-- [ ] Tool bawaan: read/list/grep/write/edit/run/git
-- [ ] Kompresi output ala RTK + repo map
-- [ ] Checkpoint/undo, loop lint/test
+- [x] Paste multi-baris + hapus teks di blok pesan
+- [x] `orca-setup` web localhost (API key, base URL, detect model,
+      tes koneksi + tool calling)
+- [x] Mesin agent: tool calling OpenAI-compatible, streaming
+- [x] Tool bawaan: read/list/grep/write/edit/run/git
+- [x] Kompresi output ala RTK + repo map
+- [x] Checkpoint/undo, `/test` loop perbaikan
+- [x] Installer satu perintah `curl ... | bash`
+- [ ] Isi prompt keamanan pemilik di `prompts/security.md`
 - [ ] MCP, skill, plugin (ditunda)
 
 ## Lisensi
 
 Belum ditentukan.
+
+## Prompt keamanan
+
+Pemilik Orca menulis prompt keamanannya di
+[`prompts/security.md`](prompts/security.md). Saat install, isinya
+ditanam ke dalam CLI dan dibaca AI di awal setiap chat — bukan
+diisi lewat `orca-setup`. Di atasnya ada aturan keras di kode
+(`orca_agent/security.py`): sandbox folder proyek, daftar
+perintah terlarang, izin untuk tindakan berisiko, dan sensor
+rahasia sebelum dikirim ke model.
+
+## Struktur repo
+
+```text
+ORCA-Agent/
+├── orca.sh               installer (curl | bash / bash orca.sh)
+├── orca.py               perintah orca
+├── orca_setup.py         perintah orca-setup
+├── prompts/security.md   prompt keamanan pemilik
+├── orca_agent/           mesin, UI, tool, keamanan, setup web
+└── tests/                tes unit + mock provider
+```

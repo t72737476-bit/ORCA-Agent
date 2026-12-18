@@ -1,0 +1,715 @@
+"""UI terminal Orca Agent: chat, menu /, paste, izin tool, token."""
+
+import curses
+import os
+import queue
+import subprocess
+import textwrap
+import threading
+import time
+from pathlib import Path
+
+from . import VERSION
+from .commands import COMMANDS, TOOLS_INFO
+from .compress import compress_output
+from .config import is_configured, load_config, masked_key, save_config
+from .context import repo_map
+from .engine import Engine
+from .input_editor import InputEditor
+from .logo import LOGO_PAIRS, init_logo_pairs, logo_block_lines, logo_lines
+from .security import check_command, resolve_in_project
+
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+(C_ACCENT, C_BUILD, C_PLAN, C_DIM, C_USER, C_AI, C_ERR, C_OK,
+ C_BADGE_B, C_BADGE_P) = range(1, 11)
+
+
+class OrcaUI:
+    def __init__(self, stdscr):
+        self.scr = stdscr
+        self.cfg = load_config()
+        self.folder = Path.cwd()
+        self.engine = Engine(self.cfg, self.folder) if is_configured(self.cfg) else None
+        self.messages = []
+        self.editor = InputEditor()
+        self.history = []
+        self.hist_idx = None
+        self.palette_idx = 0
+        self.events = queue.Queue()
+        self.busy = False
+        self.thinking = False
+        self.perm_wait = None
+        self.current_ai = None
+        self.tokens_in = 0
+        self.tokens_out = 0
+        self._welcome()
+
+    @property
+    def mode(self):
+        return self.engine.mode if self.engine else "build"
+
+    @property
+    def model(self):
+        return self.cfg.get("model", "belum setup")
+
+    def _welcome(self):
+        self.add("sys", f"Selamat datang di Orca Agent v{VERSION}.")
+        self.add("sys", "Prompt keamanan tertanam di CLI, dibaca AI di awal chat.")
+        if self.engine:
+            self.add("sys", "Ketik / untuk menu · /plan rencana · /build eksekusi.")
+            self.add("sys", "Paste teks panjang aman: tidak langsung terkirim. "
+                            "Alt+Enter baris baru, Enter kirim.")
+        else:
+            self.add("err", "Belum setup. Keluar (Ctrl+D), jalankan orca-setup, "
+                            "lalu orca lagi.")
+
+    def add(self, kind, text):
+        self.messages.append([kind, text])
+        return self.messages[-1]
+
+    # ------------------------------------------------------------ gambar
+    def _input_rows(self, w, h):
+        avail = max(8, w - 7)
+        rows = 0
+        for para in self.editor.buf.split("\n"):
+            rows += max(1, (len(para) + avail - 1) // avail)
+        return max(1, min(rows, 6, max(1, h // 4)))
+
+    def draw(self):
+        scr = self.scr
+        h, w = scr.getmaxyx()
+        scr.erase()
+        if h < 9 or w < 30:
+            scr.addstr(0, 0, "Layar terlalu kecil untuk Orca."[:w - 1])
+            scr.refresh()
+            return
+        header_h = 3 if h >= 15 else 1
+        input_rows = self._input_rows(w, h)
+        input_h = input_rows + 2
+        input_y = h - 1 - input_h
+        palette = self.palette_items()
+        pal_h = max(0, min(7, len(palette), input_y - header_h - 3))
+        self._draw_header(w, header_h)
+        self._draw_chat(header_h, input_y - pal_h, w, h)
+        if pal_h:
+            self._draw_palette(palette, input_y - pal_h, pal_h, w)
+        self._draw_input(input_y, w, input_rows)
+        self._draw_status(h - 1, w)
+        scr.refresh()
+
+    def _put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        text = text[:max(0, w - x - 1)]
+        try:
+            if curses.pair_number(attr) == C_DIM:
+                attr |= curses.A_DIM
+        except (curses.error, ValueError):
+            pass
+        try:
+            self.scr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+
+    def _draw_header(self, w, header_h):
+        self._put(0, 1, "ORCA AGENT", curses.color_pair(C_ACCENT) | curses.A_BOLD)
+        if w >= 44:
+            self._put(0, 12, f"v{VERSION}", curses.color_pair(C_DIM))
+        if w >= 62:
+            right = f"Termux · {self.folder.name or '/'}"
+            self._put(0, w - len(right) - 2, right, curses.color_pair(C_DIM))
+        if header_h >= 3:
+            folder = str(self.folder).replace(str(Path.home()), "~", 1)
+            self._put(1, 1, f"model: {self.model}   folder: {folder}",
+                      curses.color_pair(C_DIM))
+            self._put(2, 0, "─" * (w - 1), curses.color_pair(C_DIM))
+
+    def _logo_cols(self, w, h):
+        if w >= 70 and h >= 34:
+            return 56
+        if w >= 58 and h >= 30:
+            return 48
+        if w >= 46 and h >= 29:
+            return 40
+        if w >= 38 and h >= 22:
+            return 32
+        return 0
+
+    def _wrapped_lines(self, w, h):
+        lines = []
+        cols = self._logo_cols(w, h)
+        if cols:
+            level_attr = {3: curses.color_pair(C_USER) | curses.A_BOLD,
+                          2: curses.color_pair(C_USER),
+                          1: curses.color_pair(C_ACCENT),
+                          0: curses.color_pair(C_DIM)}
+            indent = " " * max(0, (w - cols) // 2 - 1)
+            if LOGO_PAIRS:
+                for runs in logo_block_lines(cols):
+                    lines.append((indent, 0, [(t, curses.color_pair(LOGO_PAIRS[k]))
+                                              for t, k in runs], 0))
+            else:
+                for runs in logo_lines(cols):
+                    lines.append((indent, 0, [(t, level_attr[lv])
+                                              for t, lv in runs], 0))
+            lines.append(("", 0, "", 0))
+        styles = {
+            "user": ("> ", curses.color_pair(C_USER) | curses.A_BOLD),
+            "ai": ("● ", curses.color_pair(C_AI)),
+            "tool": ("  └ ", curses.color_pair(C_DIM)),
+            "sys": ("  ", curses.color_pair(C_DIM)),
+            "err": ("  ", curses.color_pair(C_ERR)),
+            "perm": ("  ", curses.color_pair(C_PLAN) | curses.A_BOLD),
+            "diff_add": ("  ", curses.color_pair(C_OK)),
+            "diff_del": ("  ", curses.color_pair(C_ERR)),
+        }
+        for kind, text in self.messages:
+            prefix, attr = styles.get(kind, ("  ", 0))
+            body_attr = curses.color_pair(C_USER) if kind == "ai" else attr
+            body_w = max(10, w - len(prefix) - 2)
+            first = True
+            for para in text.split("\n"):
+                wrapped = textwrap.wrap(para, body_w, replace_whitespace=False,
+                                        drop_whitespace=False) or [""]
+                for seg in wrapped:
+                    lines.append((prefix if first else " " * len(prefix),
+                                  attr, seg, body_attr))
+                    first = False
+            if kind in ("user", "ai"):
+                lines.append(("", 0, "", 0))
+        if self.thinking:
+            frame = SPINNER[int(time.time() * 10) % len(SPINNER)]
+            lines.append((f"{frame} ", curses.color_pair(C_ACCENT),
+                          "Orca berpikir…", curses.color_pair(C_DIM)))
+        return lines
+
+    def _draw_chat(self, top, bottom, w, h):
+        lines = self._wrapped_lines(w, h)
+        visible = lines[-(bottom - top):] if bottom > top else []
+        y = top
+        for prefix, p_attr, seg, attr in visible:
+            self._put(y, 1, prefix, p_attr)
+            x = 1 + len(prefix)
+            if isinstance(seg, list):
+                for text, run_attr in seg:
+                    self._put(y, x, text, run_attr)
+                    x += len(text)
+            else:
+                self._put(y, x, seg, attr)
+            y += 1
+
+    def palette_items(self):
+        buf = self.editor.buf
+        if not buf.startswith("/") or " " in buf or "\n" in buf:
+            return []
+        return [(c, d) for c, d in COMMANDS if c.startswith(buf)]
+
+    def _draw_palette(self, items, y0, pal_h, w):
+        self.palette_idx = max(0, min(self.palette_idx, len(items) - 1))
+        start = max(0, min(self.palette_idx - pal_h + 1, len(items) - pal_h))
+        for row, i in enumerate(range(start, start + pal_h)):
+            cmd, desc = items[i]
+            attr = curses.A_REVERSE if i == self.palette_idx else 0
+            self._put(y0 + row, 1, f" {cmd:<10} {desc}".ljust(w - 3), attr)
+
+    def _draw_input(self, y, w, rows):
+        mode_attr = curses.color_pair(C_BUILD if self.mode == "build" else C_PLAN)
+        self._put(y, 1, "╭" + "─" * (w - 4) + "╮", mode_attr)
+        for r in range(rows):
+            self._put(y + 1 + r, 1, "│", mode_attr)
+            self._put(y + 1 + r, w - 2, "│", mode_attr)
+        self._put(y + 1, 3, "> ", curses.color_pair(C_ACCENT) | curses.A_BOLD)
+        self._put(y + rows + 1, 1, "╰" + "─" * (w - 4) + "╯", mode_attr)
+        avail = max(8, w - 7)
+        # Pecah buffer jadi baris visual + posisi kursor
+        visual = []
+        cursor_row = cursor_col = 0
+        pos = 0
+        for para in self.editor.buf.split("\n"):
+            chunks = [para[i:i + avail] for i in range(0, max(1, len(para)), avail)] or [""]
+            for ci, chunk in enumerate(chunks):
+                start = pos + ci * avail
+                if start <= self.editor.cursor <= start + len(chunk):
+                    cursor_row = len(visual)
+                    cursor_col = self.editor.cursor - start
+                visual.append(chunk)
+            pos += len(para) + 1
+        scroll = max(0, min(cursor_row - rows + 1, len(visual) - rows))
+        for r in range(rows):
+            idx = scroll + r
+            if idx < len(visual):
+                self._put(y + 1 + r, 5, visual[idx])
+        try:
+            self.scr.move(y + 1 + (cursor_row - scroll),
+                          min(5 + cursor_col, w - 3))
+        except curses.error:
+            pass
+
+    def _draw_status(self, y, w):
+        badge = " BUILD " if self.mode == "build" else " PLAN "
+        badge_attr = curses.color_pair(
+            C_BADGE_B if self.mode == "build" else C_BADGE_P) | curses.A_BOLD
+        self._put(y, 1, badge, badge_attr)
+        total = self.tokens_in + self.tokens_out
+        live = " · mengalir…" if self.busy else ""
+        if w >= 95:
+            status = (f"  token in {self.tokens_in} · out {self.tokens_out} "
+                      f"· total {total}{live}   / menu · paste aman · "
+                      f"Ctrl+W hapus kata · Ctrl+D keluar")
+        elif w >= 62:
+            status = (f"  in {self.tokens_in} · out {self.tokens_out} · "
+                      f"total {total}{live}  / menu · ^W hapus kata")
+        else:
+            status = f"  in {self.tokens_in} · out {self.tokens_out} · tot {total}"
+        self._put(y, 1 + len(badge), status, curses.color_pair(C_DIM))
+
+    # ------------------------------------------------------------ mesin
+    def _ask_permission(self, label, diff):
+        event = threading.Event()
+        self.events.put(("perm", label, diff, event))
+        event.wait()
+        return self.perm_result
+
+    def send_to_engine(self, text):
+        if not self.engine:
+            self.add("err", "Belum setup. Jalankan orca-setup dulu.")
+            return
+        self.busy = True
+        self.thinking = True
+        self.current_ai = None
+
+        def on_text(chunk):
+            self.events.put(("text", chunk))
+
+        def on_tool(label):
+            self.events.put(("tool", label))
+
+        def on_usage(tin, tout):
+            self.events.put(("usage", tin, tout))
+
+        def worker():
+            try:
+                result = self.engine.send(
+                    text, on_text=on_text, on_tool=on_tool,
+                    on_usage=on_usage, ask_permission=self._ask_permission)
+                self.events.put(("done", result))
+            except Exception as e:
+                self.events.put(("error", f"ERROR: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def poll_events(self):
+        while True:
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                return
+            kind = event[0]
+            if kind == "text":
+                self.thinking = False
+                if self.current_ai is None:
+                    self.current_ai = self.add("ai", "")
+                self.current_ai[1] += event[1]
+            elif kind == "tool":
+                self.thinking = True
+                self.add("tool", event[1])
+                self.current_ai = None
+            elif kind == "usage":
+                self.tokens_in, self.tokens_out = event[1], event[2]
+            elif kind == "perm":
+                _, label, diff, done_event = event
+                self.thinking = False
+                self.add("perm", f"Izin diperlukan: {label}")
+                for line in (diff or "").splitlines()[:20]:
+                    self.add("diff_add" if line.startswith("+") else
+                             "diff_del" if line.startswith("-") else "sys", line)
+                self.add("perm", "[y] izinkan   [n] tolak   [a] izinkan semua sesi ini")
+                self.perm_wait = done_event
+            elif kind == "done":
+                self.busy = False
+                self.thinking = False
+                if self.current_ai is None and event[1]:
+                    self.add("ai", event[1])
+                self.current_ai = None
+            elif kind == "error":
+                self.busy = False
+                self.thinking = False
+                self.add("err", event[1])
+                self.current_ai = None
+            elif kind == "sys":
+                self.add("sys", event[1])
+            elif kind == "busy_done":
+                self.busy = False
+                self.thinking = False
+
+    # ------------------------------------------------------------ perintah
+    def run_command(self, text):
+        parts = text.split()
+        cmd = parts[0].lower()
+        arg = text[len(parts[0]):].strip()
+        eng = self.engine
+        if cmd == "/exit":
+            raise KeyboardInterrupt
+        elif cmd == "/help":
+            self.add("ai", "Perintah Orca:\n" + "\n".join(
+                f"{c:<10} {d}" for c, d in COMMANDS))
+        elif cmd == "/tools":
+            self.add("ai", "Tool agent:\n" + "\n".join(TOOLS_INFO))
+        elif cmd in ("/plan", "/build"):
+            if eng:
+                eng.mode = cmd[1:]
+                eng.refresh_system()
+            self.add("sys", f"Mode {cmd[1:].upper()} aktif.")
+        elif cmd == "/clear":
+            self.messages = []
+        elif cmd == "/new":
+            if eng:
+                eng.reset_chat()
+            self.messages = []
+            self._welcome()
+        elif cmd == "/status":
+            self.add("ai", f"model: {self.model}\n"
+                           f"base URL: {self.cfg.get('base_url', '-')}\n"
+                           f"API key: {masked_key(self.cfg) or 'belum setup'}\n"
+                           f"mode: {self.mode}\nfolder: {self.folder}\n"
+                           f"token in {self.tokens_in} · out {self.tokens_out}")
+        elif cmd == "/tokens":
+            self.add("ai", f"Token sesi ini — in {self.tokens_in}, "
+                           f"out {self.tokens_out}, "
+                           f"total {self.tokens_in + self.tokens_out}.")
+        elif cmd == "/model":
+            if arg:
+                self.cfg["model"] = arg
+                save_config(self.cfg)
+                if eng:
+                    eng.cfg = self.cfg
+                self.add("sys", f"Model diganti: {arg}")
+            else:
+                self.add("ai", f"Model sekarang: {self.model}")
+        elif cmd == "/add":
+            if not eng or not arg:
+                self.add("err", "Pakai: /add <file>")
+            else:
+                try:
+                    path = resolve_in_project(self.folder, arg)
+                    rel = str(path.relative_to(self.folder.resolve()))
+                    if not path.exists():
+                        self.add("err", f"File tidak ditemukan: {arg}")
+                    elif rel in eng.context_files:
+                        self.add("sys", f"Sudah terlampir: {rel}")
+                    else:
+                        eng.context_files.append(rel)
+                        eng.refresh_system()
+                        self.add("sys", f"Terlampir ke konteks: {rel}")
+                except Exception as e:
+                    self.add("err", str(e))
+        elif cmd == "/drop":
+            if eng and arg in eng.context_files:
+                eng.context_files.remove(arg)
+                eng.refresh_system()
+                self.add("sys", f"Dilepas dari konteks: {arg}")
+            else:
+                self.add("err", f"Tidak ada di konteks: {arg}")
+        elif cmd == "/ls":
+            files = eng.context_files if eng else []
+            self.add("ai", "File di konteks:\n" + ("\n".join(files) if files
+                                                   else "(kosong)"))
+        elif cmd == "/map":
+            self.add("ai", "Repo map:\n" + repo_map(self.folder))
+        elif cmd == "/cd":
+            if not arg:
+                self.add("ai", f"Folder proyek sekarang: {self.folder}")
+            else:
+                target = Path(arg).expanduser()
+                if not target.is_absolute():
+                    target = self.folder / target
+                target = target.resolve()
+                if target.is_dir():
+                    self.folder = target
+                    os.chdir(target)
+                    if eng:
+                        eng.set_project(target)
+                    self.add("sys", f"Pindah ke folder proyek: {target}")
+                    self.add("sys", "Lampiran file lama dilepas (beda proyek).")
+                else:
+                    self.add("err", f"Folder tidak ditemukan: {arg}")
+        elif cmd == "/diff":
+            self.add("ai", eng.checkpoint.diff() if eng else "Belum setup.")
+        elif cmd == "/undo":
+            self.add("sys", eng.checkpoint.undo() if eng else "Belum setup.")
+        elif cmd == "/history":
+            count = len(eng.messages) - 1 if eng else 0
+            self.add("ai", f"Riwayat chat: {count} pesan, "
+                           f"token in {self.tokens_in} · out {self.tokens_out}.")
+        elif cmd == "/compact":
+            if not eng:
+                self.add("err", "Belum setup.")
+            elif self.busy:
+                self.add("sys", "Tunggu jawaban selesai dulu.")
+            else:
+                self.busy = True
+                self.thinking = True
+
+                def compact_worker():
+                    try:
+                        msg = eng.compact()
+                        self.events.put(("sys", msg))
+                    except Exception as e:
+                        self.events.put(("error", f"ERROR compact: {e}"))
+                    self.events.put(("busy_done",))
+                threading.Thread(target=compact_worker, daemon=True).start()
+        elif cmd == "/save":
+            name = arg or "orca-chat.md"
+            try:
+                path = resolve_in_project(self.folder, name)
+                lines = ["# Percakapan Orca Agent\n"]
+                for kind, text in self.messages:
+                    lines.append(f"**{kind}:** {text}\n")
+                path.write_text("\n".join(lines), encoding="utf-8")
+                self.add("sys", f"Tersimpan: {name}")
+            except Exception as e:
+                self.add("err", str(e))
+        elif cmd in ("/git", "/run", "/commit"):
+            if cmd == "/git":
+                command = f"git {arg}"
+            elif cmd == "/commit":
+                msg = arg or "Update dari Orca Agent"
+                command = f"git add -A && git commit -m {msg!r}"
+            else:
+                command = arg
+            if not command.strip() or check_command(command) == "deny":
+                self.add("err", "Perintah kosong atau terlarang.")
+            else:
+                proc = subprocess.run(command, shell=True, cwd=self.folder,
+                                      capture_output=True, text=True, timeout=120)
+                out = compress_output(proc.stdout + proc.stderr)
+                self.add("tool", f"$ {command}\n[exit {proc.returncode}]\n{out}")
+                if eng:
+                    eng.messages.append({
+                        "role": "user",
+                        "content": f"[Output perintah {command}]\n{out}"})
+        elif cmd == "/test":
+            prompt = (f"Jalankan test proyek ini"
+                      + (f" dengan perintah: {arg}" if arg else "")
+                      + ". Kalau gagal, cari sumber masalahnya, perbaiki, "
+                        "lalu jalankan lagi sampai hijau.")
+            self.add("user", text)
+            self.send_to_engine(prompt)
+        else:
+            self.add("err", f"Perintah tidak dikenal: {cmd}. Ketik /help.")
+
+    def submit(self):
+        text = self.editor.buf.strip()
+        if not text:
+            return
+        self.history.append(self.editor.buf)
+        self.hist_idx = None
+        self.editor.clear()
+        self.palette_idx = 0
+        if text.startswith("/") and "\n" not in text:
+            self.run_command(text)
+        else:
+            self.add("user", text)
+            self.send_to_engine(text)
+
+    # ------------------------------------------------------------ input
+    def _read_escape(self):
+        """Baca kelanjutan urutan ESC; tangani paste dan Alt+key."""
+        self.scr.timeout(30)
+        try:
+            nxt = self.scr.get_wch()
+        except curses.error:
+            return "esc"
+        finally:
+            self.scr.timeout(50)
+        if nxt in ("\n", "\r"):
+            self.editor.insert("\n")          # Alt+Enter: baris baru
+            return None
+        if nxt == "b":
+            self.editor.move_word_left()
+            return None
+        if nxt == "f":
+            self.editor.move_word_right()
+            return None
+        if nxt == "\x7f":
+            self.editor.delete_word_before()  # Alt+Backspace
+            return None
+        if nxt != "[":
+            return None
+        seq = ""
+        self.scr.timeout(30)
+        try:
+            while len(seq) < 8:
+                ch = self.scr.get_wch()
+                if not isinstance(ch, str):
+                    break
+                seq += ch
+                if ch.isalpha() or ch == "~":
+                    break
+        except curses.error:
+            pass
+        finally:
+            self.scr.timeout(50)
+        if seq == "200~":
+            self._read_paste()
+        return None
+
+    def _read_paste(self):
+        """Bracketed paste: ambil semua sampai ESC [ 201 ~."""
+        chars = []
+        tail = ""
+        self.scr.timeout(2000)
+        try:
+            while True:
+                ch = self.scr.get_wch()
+                if not isinstance(ch, str):
+                    continue
+                tail += ch
+                if tail.endswith("\x1b[201~"):
+                    chars.append(tail[:-len("\x1b[201~")])
+                    break
+                if len(tail) > 8:
+                    chars.append(tail[:-8])
+                    tail = tail[-8:]
+        except curses.error:
+            chars.append(tail)
+        finally:
+            self.scr.timeout(50)
+        self.editor.insert("".join(chars))
+
+    def handle_key(self, key):
+        if self.perm_wait is not None:
+            if isinstance(key, str) and key.lower() in ("y", "n", "a"):
+                self.perm_result = {"y": True, "n": False, "a": "all"}[key.lower()]
+                event, self.perm_wait = self.perm_wait, None
+                event.set()
+            return
+        ed = self.editor
+        palette = self.palette_items()
+        if key == "\x1b":
+            if self._read_escape() == "esc":
+                ed.clear()
+        elif key in ("\n", "\r"):
+            if palette:
+                chosen = palette[self.palette_idx][0]
+                if ed.buf != chosen:
+                    ed.set(chosen + (" " if chosen in
+                                     ("/add", "/drop", "/cd", "/save",
+                                      "/git", "/run", "/commit", "/model",
+                                      "/test") else ""))
+                    self.palette_idx = 0
+                    return
+            if not self.busy:
+                self.submit()
+        elif key == "\t":
+            if palette:
+                ed.set(palette[self.palette_idx][0] + " ")
+                self.palette_idx = 0
+        elif key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+            ed.backspace()
+            self.palette_idx = 0
+        elif key == curses.KEY_DC:
+            ed.delete()
+        elif key == "\x17":      # Ctrl+W
+            ed.delete_word_before()
+        elif key == "\x15":      # Ctrl+U
+            ed.delete_to_start()
+        elif key == "\x0b":      # Ctrl+K
+            ed.delete_to_end()
+        elif key == "\x01":      # Ctrl+A
+            ed.move_home()
+        elif key == "\x05":      # Ctrl+E
+            ed.move_end()
+        elif key == "\x03":      # Ctrl+C
+            ed.clear()
+        elif key == "\x04":      # Ctrl+D
+            if not ed.buf:
+                raise KeyboardInterrupt
+            ed.delete()
+        elif key == curses.KEY_LEFT:
+            ed.move_left()
+        elif key == curses.KEY_RIGHT:
+            ed.move_right()
+        elif key == curses.KEY_HOME:
+            ed.move_home()
+        elif key == curses.KEY_END:
+            ed.move_end()
+        elif key == curses.KEY_UP:
+            if palette:
+                self.palette_idx = max(0, self.palette_idx - 1)
+            elif ed.is_multiline:
+                ed.move_up()
+            elif self.history:
+                if self.hist_idx is None:
+                    self.hist_idx = len(self.history) - 1
+                else:
+                    self.hist_idx = max(0, self.hist_idx - 1)
+                ed.set(self.history[self.hist_idx])
+        elif key == curses.KEY_DOWN:
+            if palette:
+                self.palette_idx = min(len(palette) - 1, self.palette_idx + 1)
+            elif ed.is_multiline:
+                ed.move_down()
+            elif self.hist_idx is not None:
+                self.hist_idx += 1
+                if self.hist_idx >= len(self.history):
+                    self.hist_idx = None
+                    ed.clear()
+                else:
+                    ed.set(self.history[self.hist_idx])
+        elif key == curses.KEY_RESIZE:
+            pass
+        elif isinstance(key, str) and key.isprintable():
+            ed.insert(key)
+            self.palette_idx = 0
+
+    def run(self):
+        self.scr.timeout(50)
+        while True:
+            self.poll_events()
+            self.draw()
+            try:
+                key = self.scr.get_wch()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                return
+            try:
+                self.handle_key(key)
+            except KeyboardInterrupt:
+                return
+
+
+def main(stdscr=None):
+    def _main(scr):
+        curses.curs_set(1)
+        scr.keypad(True)
+        if curses.has_colors():
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(C_ACCENT, curses.COLOR_CYAN, -1)
+            curses.init_pair(C_BUILD, curses.COLOR_GREEN, -1)
+            curses.init_pair(C_PLAN, curses.COLOR_YELLOW, -1)
+            curses.init_pair(C_DIM, curses.COLOR_WHITE, -1)
+            curses.init_pair(C_USER, curses.COLOR_WHITE, -1)
+            curses.init_pair(C_AI, curses.COLOR_CYAN, -1)
+            curses.init_pair(C_ERR, curses.COLOR_RED, -1)
+            curses.init_pair(C_OK, curses.COLOR_GREEN, -1)
+            curses.init_pair(C_BADGE_B, curses.COLOR_BLACK, curses.COLOR_GREEN)
+            curses.init_pair(C_BADGE_P, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+            init_logo_pairs()
+        os.write(1, b"\x1b[?2004h")   # bracketed paste on
+        try:
+            OrcaUI(scr).run()
+        finally:
+            os.write(1, b"\x1b[?2004l")
+
+    if stdscr is not None:
+        _main(stdscr)
+    else:
+        curses.wrapper(_main)
+
+
+if __name__ == "__main__":
+    main()

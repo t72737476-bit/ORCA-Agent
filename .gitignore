@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+orca_agent/_security_prompt.py
+.orca/
