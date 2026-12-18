@@ -32,7 +32,7 @@ kompatibel dengan OpenAI.
   .
 ```
 
-> **Status saat ini: v1.0.1 — versi kompleks.** Mesin agent,
+> **Status saat ini: v1.0.2 — versi kompleks.** Mesin agent,
 > `orca-setup` web localhost, tool bawaan, keamanan berlapis,
 > paste multi-baris, dan installer satu perintah sudah jadi.
 

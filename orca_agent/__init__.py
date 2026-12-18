@@ -1,3 +1,3 @@
 """Orca Agent — AI coding agent native Termux."""
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"

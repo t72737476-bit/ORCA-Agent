@@ -360,6 +360,9 @@ class OrcaUI:
     def run_command(self, text):
         parts = text.split()
         cmd = parts[0].lower()
+        cmd = {"/token": "/tokens", "/tool": "/tools",
+               "/histori": "/history", "/keluar": "/exit",
+               "/bantuan": "/help"}.get(cmd, cmd)
         arg = text[len(parts[0]):].strip()
         eng = self.engine
         if cmd == "/exit":
@@ -628,20 +631,18 @@ class OrcaUI:
             if self._read_escape() == "esc":
                 ed.clear()
         elif key in ("\n", "\r"):
-            if palette:
-                chosen = palette[self.palette_idx][0]
-                if ed.buf != chosen:
-                    ed.set(chosen + (" " if chosen in
-                                     ("/add", "/drop", "/cd", "/save",
-                                      "/git", "/run", "/commit", "/model",
-                                      "/test") else ""))
-                    self.palette_idx = 0
-                    return
+            # Enter = jalankan persis yang diketik. Melengkapi command
+            # hanya dengan Tab, supaya huruf yang sudah dihapus tidak
+            # muncul lagi sendiri.
             if not self.busy:
                 self.submit()
         elif key == "\t":
             if palette:
-                ed.set(palette[self.palette_idx][0] + " ")
+                chosen = palette[self.palette_idx][0]
+                ed.set(chosen + (" " if chosen in
+                                 ("/add", "/drop", "/cd", "/save", "/git",
+                                  "/run", "/commit", "/model", "/test")
+                                 else ""))
                 self.palette_idx = 0
         elif key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
             ed.backspace()
@@ -677,19 +678,15 @@ class OrcaUI:
                 self.palette_idx = max(0, self.palette_idx - 1)
             elif ed.is_multiline:
                 ed.move_up()
-            elif not ed.buf:
-                self.scroll_chat(3)
             else:
-                self.history_prev()
+                self.scroll_chat(3)
         elif key == curses.KEY_DOWN:
             if palette:
                 self.palette_idx = min(len(palette) - 1, self.palette_idx + 1)
             elif ed.is_multiline:
                 ed.move_down()
-            elif not ed.buf:
-                self.scroll_chat(-3)
             else:
-                self.history_next()
+                self.scroll_chat(-3)
         elif key == curses.KEY_PPAGE:
             self.scroll_chat(15)
         elif key == curses.KEY_NPAGE:
@@ -735,10 +732,8 @@ def main(stdscr=None):
     def _main(scr):
         curses.curs_set(1)
         scr.keypad(True)
-        try:
-            curses.mousemask(curses.ALL_MOUSE_EVENTS)
-        except curses.error:
-            pass
+        # Sengaja tanpa mousemask: di Termux mouse capture membuat
+        # swipe layar tidak diteruskan sebagai scroll/panah.
         if curses.has_colors():
             curses.start_color()
             curses.use_default_colors()
