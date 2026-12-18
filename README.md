@@ -32,7 +32,7 @@ kompatibel dengan OpenAI.
   .
 ```
 
-> **Status saat ini: v1.0.3 — versi kompleks.** Mesin agent,
+> **Status saat ini: v1.1.0 — versi kompleks + MCP & skill bawaan.** Mesin agent,
 > `orca-setup` web localhost, tool bawaan, keamanan berlapis,
 > paste multi-baris, dan installer satu perintah sudah jadi.
 
@@ -111,6 +111,24 @@ untuk mengedit API key, base URL, dan model.
   dengan label bahasa dan syntax highlighting (keyword, string,
   komentar, angka, fungsi), inline `code`, **bold**, dan heading
   ikut berwarna, seperti Claude Code.
+- **MCP bawaan, dipanggil dengan `@`** — Orca yang menyediakan
+  servernya, pengguna tidak menambah server sendiri. Paket ringan
+  aktif bawaan: `@fetch` (baca URL), `@search` (cari internet),
+  `@memory` (ingat antar sesi), `@time`. Paket lengkap opsional:
+  `@docs`, `@sqlite` (read-only), `@thinking`, `@github`.
+  Kelola lewat `/mcp`.
+- **GitHub dengan izin per tindakan** — hubungkan lewat `/mcp
+  github connect`: tombol buat token klasik dengan izin `repo`,
+  `workflow`, `delete_repo` sudah tercentang, pengguna hanya
+  pencet Generate lalu tempel token. Setiap AI mau memakai
+  GitHub, muncul niatnya dan tombol **[ Izinkan ] / [ Tolak ]**;
+  hapus repo wajib ketik ulang nama repo. Token hanya di HP.
+- **Skill bawaan, dipanggil dengan `@`** — prompt pengetahuan
+  tertanam di CLI: `@craft-anything`, `@coding` (selalu aktif),
+  `@debugging`, `@android`, `@web`, `@ui`, `@git`, `@testing`,
+  `@security`, `@termux`. Hanya dimuat saat dipanggil, hemat
+  token. Kelola lewat `/skills`. Contoh:
+  `@github @craft-anything pelajari repo ini lalu buat versi kita`.
 - **UI responsif untuk HP** — logo orca berwarna yang mengecil
   mengikuti layar, layout stabil saat font Termux
   diperbesar/diperkecil atau layar diputar, menu `/` yang bisa
@@ -145,6 +163,8 @@ Ketik `/` untuk membuka menu perintah.
 | `/status` | provider, model, mode, folder, token |
 | `/run <perintah>` | jalankan perintah shell, output masuk konteks |
 | `/test [perintah]` | jalankan test, AI perbaiki kalau gagal |
+| `/mcp` | MCP bawaan: daftar, on/off, hubungkan GitHub |
+| `/skills` | skill bawaan: daftar, on/off |
 | `/tools` | daftar tool agent |
 | `/help` | bantuan semua perintah |
 | `/exit` | keluar |
@@ -180,7 +200,9 @@ rapi, provider bebas, dan hemat token.
 - [x] Checkpoint/undo, `/test` loop perbaikan
 - [x] Installer satu perintah `curl ... | bash`
 - [ ] Isi prompt keamanan pemilik di `prompts/security.md`
-- [ ] MCP, skill, plugin (ditunda)
+- [x] MCP bawaan (ringan aktif, lengkap opsional) + skill bawaan,
+      dipanggil dengan `@`, GitHub izin per tindakan
+- [ ] Plugin (ditunda)
 
 ## Lisensi
 

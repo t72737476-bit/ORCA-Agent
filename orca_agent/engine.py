@@ -13,6 +13,9 @@ from .checkpoint import Checkpoint
 from .compress import est_tokens
 from .provider import ProviderError, stream_chat
 from .security import redact_secrets
+from . import mcp as mcp_mod
+from .mentions import parse_mentions
+from .skills import DEFAULT_SKILLS, skill_prompt
 from .tools import READ_ONLY_TOOLS, TOOL_SCHEMAS, ToolRunner, preview_diff, \
     tool_label
 
@@ -42,6 +45,9 @@ class Engine:
         self.context_files = []
         self.checkpoint = Checkpoint(self.project)
         self.tools = ToolRunner(self.project, self.checkpoint)
+        self.active_mcp = mcp_mod.load_mcp_state()
+        self.active_skills = set(DEFAULT_SKILLS)
+        self.mcp_tools = mcp_mod.MCPTools(self.project)
         self.messages = []
         self.tokens_in = 0
         self.tokens_out = 0
@@ -53,6 +59,7 @@ class Engine:
         self.context_files = []
         self.checkpoint = Checkpoint(self.project)
         self.tools = ToolRunner(self.project, self.checkpoint)
+        self.mcp_tools = mcp_mod.MCPTools(self.project)
         self.reset_chat()
 
     def system_prompt(self) -> str:
@@ -61,6 +68,16 @@ class Engine:
             parts.append("PROMPT KEAMANAN DARI PEMILIK ORCA "
                          "(wajib dipatuhi):\n" + SECURITY_PROMPT.strip())
         parts.append(f"Folder proyek: {self.project}\nMode: {self.mode.upper()}")
+        for name in sorted(self.active_skills):
+            parts.append(skill_prompt(name))
+        if self.active_mcp:
+            parts.append(
+                "MCP bawaan aktif: " + ", ".join(
+                    "@" + n for n in sorted(self.active_mcp))
+                + ". Tool MCP bernama mcp__<server>__<tool>. "
+                "Tindakan GitHub selalu meminta izin pengguna "
+                "lewat sistem; jelaskan niatmu singkat sebelum "
+                "memanggil tool GitHub.")
         instructions = ctx.project_instructions(self.project)
         if instructions:
             parts.append("Instruksi proyek:\n" + instructions)
@@ -105,12 +122,22 @@ class Engine:
 
         ask_permission(label, diff) -> True/False/'all'
         """
+        clean, mcp_names, skill_names = parse_mentions(user_text)
+        for name in mcp_names:
+            self.active_mcp.add(name)
+        if mcp_names:
+            mcp_mod.save_mcp_state(self.active_mcp)
+        for name in skill_names:
+            self.active_skills.add(name)
+        if clean:
+            user_text = clean
         self.refresh_system()
         self.messages.append({"role": "user",
                               "content": redact_secrets(user_text)})
-        tools = TOOL_SCHEMAS if self.mode == "build" else [
+        base = TOOL_SCHEMAS if self.mode == "build" else [
             t for t in TOOL_SCHEMAS
             if t["function"]["name"] in READ_ONLY_TOOLS]
+        tools = base + mcp_mod.schemas_for(self.active_mcp, self.mode)
         for _step in range(25):
             try:
                 result = stream_chat(
@@ -139,11 +166,35 @@ class Engine:
                     args = json.loads(call["function"]["arguments"] or "{}")
                 except ValueError:
                     args = {}
-                label = tool_label(name, args)
+                is_mcp = name.startswith("mcp__")
+                if is_mcp:
+                    label = name.replace("__", " · ")
+                else:
+                    label = tool_label(name, args)
                 if on_tool:
                     on_tool(label)
-                if self.mode == "plan" and name not in READ_ONLY_TOOLS:
+                read_only = READ_ONLY_TOOLS | mcp_mod.READ_ONLY_MCP
+                if self.mode == "plan" and name not in read_only:
                     output = "DITOLAK: mode PLAN read-only."
+                elif is_mcp and self.mcp_tools.needs_permission(name) \
+                        and ask_permission:
+                    # GitHub: izin per tindakan, tanpa "izinkan semua"
+                    niat = mcp_mod.intent(name, args)
+                    marker = ""
+                    if name == "mcp__github__delete_repo":
+                        marker = f"DELETE_REPO::{args.get('repo','')}\n"
+                    decision = ask_permission(
+                        marker + f"MCP GitHub — niat AI: {niat}\n"
+                        f"Risiko: {mcp_mod.risk(name)}", "")
+                    if decision:
+                        output = self.mcp_tools.run(name, args)
+                    else:
+                        output = ("Pengguna menolak izin GitHub untuk "
+                                  "tindakan ini. Jangan coba lagi "
+                                  "diam-diam; cari cara lain atau "
+                                  "tanya pengguna.")
+                elif is_mcp:
+                    output = self.mcp_tools.run(name, args)
                 elif (self.tools.needs_permission(name, args)
                       and not self.allow_all and ask_permission):
                     diff = preview_diff(self.project, name, args)

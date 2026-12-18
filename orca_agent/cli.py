@@ -17,7 +17,11 @@ from .context import repo_map
 from .engine import Engine
 from .input_editor import InputEditor
 from .logo import LOGO_PAIRS, init_logo_pairs, logo_block_lines, logo_lines
+from . import mcp as mcp_mod
+from .github_auth import run_github_connect
 from .markdown_render import render_markdown
+from .mentions import mention_items, parse_mentions
+from .skills import SKILLS, skill_tokens
 from .security import check_command, resolve_in_project
 
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -76,6 +80,8 @@ class OrcaUI:
         self.busy = False
         self.thinking = False
         self.perm_wait = None
+        self.perm_confirm = None   # nama repo yang harus diketik ulang
+        self.perm_typed = ""
         self.current_ai = None
         self.tokens_in = 0
         self.tokens_out = 0
@@ -95,7 +101,9 @@ class OrcaUI:
         self.add("sys", f"Selamat datang di Orca Agent v{VERSION}.")
         self.add("sys", "Prompt keamanan tertanam di CLI, dibaca AI di awal chat.")
         if self.engine:
-            self.add("sys", "Ketik / untuk menu · /plan rencana · /build eksekusi.")
+            self.add("sys", "Ketik / untuk menu · @ untuk MCP & skill "
+                            "(mis. @github @craft-anything).")
+            self.add("sys", "/plan rencana · /build eksekusi · /mcp · /skills")
             self.add("sys", "Paste teks panjang aman: tidak langsung terkirim. "
                             "Alt+Enter baris baru, Enter kirim.")
         else:
@@ -127,11 +135,18 @@ class OrcaUI:
         input_h = input_rows + 2
         input_y = h - 1 - input_h
         palette = self.palette_items()
-        pal_h = max(0, min(7, len(palette), input_y - header_h - 3))
+        chips = self._chips_text()
+        chip_h = 1 if chips else 0
+        pal_h = max(0, min(7, len(palette),
+                           input_y - header_h - 3 - chip_h))
         self._draw_header(w, header_h)
-        self._draw_chat(header_h, input_y - pal_h, w, h)
+        self._draw_chat(header_h, input_y - pal_h - chip_h, w, h)
         if pal_h:
-            self._draw_palette(palette, input_y - pal_h, pal_h, w)
+            self._draw_palette(palette, input_y - pal_h - chip_h,
+                               pal_h, w)
+        if chip_h:
+            self._put(input_y - 1, 1, chips,
+                      curses.color_pair(C_ACCENT) | curses.A_BOLD)
         self._draw_input(input_y, w, input_rows)
         self._draw_status(h - 1, w)
         scr.refresh()
@@ -275,7 +290,30 @@ class OrcaUI:
                 self._put(y, x, seg, attr)
             y += 1
 
+    def _chips_text(self):
+        if not self.engine:
+            return ""
+        chips = ["@" + n for n in sorted(self.engine.active_mcp)]
+        chips += ["@" + n for n in sorted(self.engine.active_skills)]
+        return "aktif: " + " ".join(chips) if chips else ""
+
+    def _mention_token(self):
+        """Token @ yang sedang diketik di kursor: (awal, prefix)."""
+        buf, cur = self.editor.buf, self.editor.cursor
+        i = cur
+        while i > 0 and (buf[i - 1].islower() or buf[i - 1].isdigit()
+                         or buf[i - 1] == "-"):
+            i -= 1
+        if i > 0 and buf[i - 1] == "@" and \
+                (i == 1 or buf[i - 2] in " \t\n"):
+            return i - 1, buf[i:cur]
+        return None
+
     def palette_items(self):
+        token = self._mention_token()
+        if token is not None:
+            return [("@" + name, f"{group} · {desc}")
+                    for name, group, desc in mention_items(token[1])]
         buf = self.editor.buf
         if not buf.startswith("/") or " " in buf or "\n" in buf:
             return []
@@ -287,7 +325,7 @@ class OrcaUI:
         for row, i in enumerate(range(start, start + pal_h)):
             cmd, desc = items[i]
             attr = curses.A_REVERSE if i == self.palette_idx else 0
-            self._put(y0 + row, 1, f" {cmd:<10} {desc}".ljust(w - 3), attr)
+            self._put(y0 + row, 1, f" {cmd:<16} {desc}".ljust(w - 3), attr)
 
     def _draw_input(self, y, w, rows):
         mode_attr = curses.color_pair(C_BUILD if self.mode == "build" else C_PLAN)
@@ -398,11 +436,27 @@ class OrcaUI:
             elif kind == "perm":
                 _, label, diff, done_event = event
                 self.thinking = False
+                self.perm_confirm = None
+                self.perm_typed = ""
+                if label.startswith("DELETE_REPO::"):
+                    first, _, rest = label.partition("\n")
+                    self.perm_confirm = first.split("::", 1)[1]
+                    label = rest
                 self.add("perm", f"Izin diperlukan: {label}")
                 for line in (diff or "").splitlines()[:20]:
                     self.add("diff_add" if line.startswith("+") else
                              "diff_del" if line.startswith("-") else "sys", line)
-                self.add("perm", "[y] izinkan   [n] tolak   [a] izinkan semua sesi ini")
+                if self.perm_confirm:
+                    self.add("perm",
+                             f"Ketik ulang nama repo persis "
+                             f"({self.perm_confirm}) lalu Enter untuk "
+                             f"menghapus. Esc/n untuk batal.")
+                elif label.startswith("MCP GitHub"):
+                    self.add("perm", "[ Izinkan ]  tekan y      "
+                                     "[ Tolak ]  tekan n")
+                else:
+                    self.add("perm", "[y] izinkan   [n] tolak   "
+                                     "[a] izinkan semua sesi ini")
                 self.perm_wait = done_event
             elif kind == "done":
                 self.busy = False
@@ -422,6 +476,101 @@ class OrcaUI:
                 self.thinking = False
 
     # ------------------------------------------------------------ perintah
+    def _cmd_mcp(self, arg):
+        eng = self.engine
+        if not eng:
+            self.add("err", "Belum setup.")
+            return
+        parts = arg.split()
+        if not parts:
+            lines = ["MCP bawaan Orca (pengguna tidak menambah server):"]
+            for name, (desc, paket) in mcp_mod.MCP_SERVERS.items():
+                state = "NYALA" if name in eng.active_mcp else "MATI"
+                extra = ""
+                if name == "github":
+                    user = mcp_mod.github_user()
+                    extra = (f" · terhubung @{user}" if user
+                             else " · BELUM TERHUBUNG")
+                lines.append(f"@{name:<9} {state:<6} {desc} ({paket}){extra}")
+            lines.append("Pakai: /mcp on|off <nama> · "
+                         "/mcp github connect|disconnect · "
+                         "atau ketik @nama di chat")
+            self.add("ai", "\n".join(lines))
+            return
+        if parts[0] in ("on", "off") and len(parts) > 1:
+            name = parts[1].lstrip("@")
+            if name not in mcp_mod.MCP_SERVERS:
+                self.add("err", f"MCP tidak dikenal: {name}")
+                return
+            if parts[0] == "on":
+                eng.active_mcp.add(name)
+            else:
+                eng.active_mcp.discard(name)
+            mcp_mod.save_mcp_state(eng.active_mcp)
+            eng.refresh_system()
+            self.add("sys", f"@{name} {'nyala' if parts[0]=='on' else 'mati'}.")
+            return
+        if parts[:2] == ["github", "connect"]:
+            def on_done(user):
+                eng.active_mcp.add("github")
+                mcp_mod.save_mcp_state(eng.active_mcp)
+                eng.refresh_system()
+                self.events.put(("sys",
+                                 f"GitHub terhubung sebagai @{user}. "
+                                 "@github nyala."))
+            try:
+                url = run_github_connect(on_done=on_done)
+                self.add("sys", "Halaman hubungkan GitHub dibuka di "
+                                f"browser: {url}")
+                self.add("sys", "Pencet 'Buat Token Klasik' (izin sudah "
+                                "tercentang), Generate, salin token, "
+                                "tempel, Hubungkan. Lalu kembali ke sini.")
+            except OSError as e:
+                self.add("err", f"Tidak bisa membuka halaman: {e}")
+            return
+        if parts[:2] == ["github", "disconnect"]:
+            secrets = mcp_mod.load_secrets()
+            secrets.pop("github_token", None)
+            secrets.pop("github_user", None)
+            mcp_mod.save_secrets(secrets)
+            eng.active_mcp.discard("github")
+            mcp_mod.save_mcp_state(eng.active_mcp)
+            eng.refresh_system()
+            self.add("sys", "GitHub diputuskan, token dihapus dari HP.")
+            return
+        self.add("err", "Pakai: /mcp · /mcp on|off <nama> · "
+                        "/mcp github connect|disconnect")
+
+    def _cmd_skills(self, arg):
+        eng = self.engine
+        if not eng:
+            self.add("err", "Belum setup.")
+            return
+        parts = arg.split()
+        if not parts:
+            lines = ["Skill bawaan Orca (panggil dengan @nama):"]
+            for name, (desc, _p) in SKILLS.items():
+                state = "NYALA" if name in eng.active_skills else "MATI"
+                lines.append(f"@{name:<16} {state:<6} {desc} "
+                             f"(~{skill_tokens(name)} token)")
+            lines.append("Pakai: /skills on|off <nama> · "
+                         "atau ketik @nama di chat")
+            self.add("ai", "\n".join(lines))
+            return
+        if parts[0] in ("on", "off") and len(parts) > 1:
+            name = parts[1].lstrip("@")
+            if name not in SKILLS:
+                self.add("err", f"Skill tidak dikenal: {name}")
+                return
+            if parts[0] == "on":
+                eng.active_skills.add(name)
+            else:
+                eng.active_skills.discard(name)
+            eng.refresh_system()
+            self.add("sys", f"@{name} {'nyala' if parts[0]=='on' else 'mati'}.")
+            return
+        self.add("err", "Pakai: /skills · /skills on|off <nama>")
+
     def run_command(self, text):
         parts = text.split()
         cmd = parts[0].lower()
@@ -435,6 +584,10 @@ class OrcaUI:
         elif cmd == "/help":
             self.add("ai", "Perintah Orca:\n" + "\n".join(
                 f"{c:<10} {d}" for c, d in COMMANDS))
+        elif cmd == "/mcp":
+            self._cmd_mcp(arg)
+        elif cmd == "/skills":
+            self._cmd_skills(arg)
         elif cmd == "/tools":
             self.add("ai", "Tool agent:\n" + "\n".join(TOOLS_INFO))
         elif cmd in ("/plan", "/build"):
@@ -446,6 +599,8 @@ class OrcaUI:
             self.messages = []
         elif cmd == "/new":
             if eng:
+                from .skills import DEFAULT_SKILLS
+                eng.active_skills = set(DEFAULT_SKILLS)
                 eng.reset_chat()
             self.messages = []
             self._welcome()
@@ -592,6 +747,19 @@ class OrcaUI:
         if text.startswith("/") and "\n" not in text:
             self.run_command(text)
         else:
+            clean, mcp_names, skill_names = parse_mentions(text)
+            if (mcp_names or skill_names) and not clean and self.engine:
+                for name in mcp_names:
+                    self.engine.active_mcp.add(name)
+                if mcp_names:
+                    mcp_mod.save_mcp_state(self.engine.active_mcp)
+                for name in skill_names:
+                    self.engine.active_skills.add(name)
+                self.engine.refresh_system()
+                aktif = " ".join("@" + n for n in mcp_names + skill_names)
+                self.add("sys", f"Aktif: {aktif}. Sekarang ketik "
+                                "permintaanmu.")
+                return
             self.add("user", text)
             self.send_to_engine(text)
 
@@ -685,6 +853,25 @@ class OrcaUI:
 
     def handle_key(self, key):
         if self.perm_wait is not None:
+            if self.perm_confirm:
+                if key in ("\n", "\r"):
+                    ok = self.perm_typed.strip() == self.perm_confirm
+                    self.perm_result = ok
+                    self.add("perm", "Dikonfirmasi." if ok else
+                             "Nama repo tidak sama — dibatalkan.")
+                    event, self.perm_wait = self.perm_wait, None
+                    self.perm_confirm = None
+                    event.set()
+                elif key == "\x1b":
+                    self.perm_result = False
+                    event, self.perm_wait = self.perm_wait, None
+                    self.perm_confirm = None
+                    event.set()
+                elif key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
+                    self.perm_typed = self.perm_typed[:-1]
+                elif isinstance(key, str) and key.isprintable():
+                    self.perm_typed += key
+                return
             if isinstance(key, str) and key.lower() in ("y", "n", "a"):
                 self.perm_result = {"y": True, "n": False, "a": "all"}[key.lower()]
                 event, self.perm_wait = self.perm_wait, None
@@ -704,10 +891,19 @@ class OrcaUI:
         elif key == "\t":
             if palette:
                 chosen = palette[self.palette_idx][0]
-                ed.set(chosen + (" " if chosen in
-                                 ("/add", "/drop", "/cd", "/save", "/git",
-                                  "/run", "/commit", "/model", "/test")
-                                 else ""))
+                token = self._mention_token()
+                if token is not None and chosen.startswith("@"):
+                    start = token[0]
+                    ed.buf = (ed.buf[:start] + chosen + " "
+                              + ed.buf[ed.cursor:])
+                    ed.cursor = start + len(chosen) + 1
+                else:
+                    ed.set(chosen + (" " if chosen in
+                                     ("/add", "/drop", "/cd", "/save",
+                                      "/git", "/run", "/commit",
+                                      "/model", "/test", "/mcp",
+                                      "/skills")
+                                     else ""))
                 self.palette_idx = 0
         elif key in (curses.KEY_BACKSPACE, "\x7f", "\x08"):
             ed.backspace()

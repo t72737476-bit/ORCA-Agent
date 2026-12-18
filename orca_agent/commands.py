@@ -22,6 +22,8 @@ COMMANDS = [
     ("/status", "provider, model, mode, folder, token"),
     ("/run", "jalankan perintah shell  ·  /run <perintah>"),
     ("/test", "jalankan test, AI perbaiki kalau gagal"),
+    ("/mcp", "MCP bawaan: daftar / nyala / mati / hubungkan GitHub"),
+    ("/skills", "skill bawaan: daftar / nyala / mati"),
     ("/tools", "daftar tool agent"),
     ("/help", "bantuan semua perintah"),
     ("/exit", "keluar"),
