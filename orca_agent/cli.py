@@ -42,6 +42,8 @@ class OrcaUI:
         self.current_ai = None
         self.tokens_in = 0
         self.tokens_out = 0
+        self.scroll_offset = 0      # baris chat digeser ke atas dari bawah
+        self._last_line_count = 0
         self._welcome()
 
     @property
@@ -186,7 +188,16 @@ class OrcaUI:
 
     def _draw_chat(self, top, bottom, w, h):
         lines = self._wrapped_lines(w, h)
-        visible = lines[-(bottom - top):] if bottom > top else []
+        # Saat pengguna sedang scroll ke atas membaca, jawaban baru
+        # tidak boleh menyeret layar ke bawah.
+        if self.scroll_offset > 0 and len(lines) > self._last_line_count:
+            self.scroll_offset += len(lines) - self._last_line_count
+        self._last_line_count = len(lines)
+        height = max(0, bottom - top)
+        max_offset = max(0, len(lines) - height)
+        self.scroll_offset = max(0, min(self.scroll_offset, max_offset))
+        end = len(lines) - self.scroll_offset
+        visible = lines[max(0, end - height):end] if height else []
         y = top
         for prefix, p_attr, seg, attr in visible:
             self._put(y, 1, prefix, p_attr)
@@ -253,6 +264,8 @@ class OrcaUI:
         self._put(y, 1, badge, badge_attr)
         total = self.tokens_in + self.tokens_out
         live = " · mengalir…" if self.busy else ""
+        if self.scroll_offset > 0:
+            live += f" · ↑{self.scroll_offset} baris (↓/ketik untuk kembali)"
         if w >= 95:
             status = (f"  token in {self.tokens_in} · out {self.tokens_out} "
                       f"· total {total}{live}   / menu · paste aman · "
@@ -503,6 +516,7 @@ class OrcaUI:
         text = self.editor.buf.strip()
         if not text:
             return
+        self.scroll_offset = 0
         self.history.append(self.editor.buf)
         self.hist_idx = None
         self.editor.clear()
@@ -512,6 +526,29 @@ class OrcaUI:
         else:
             self.add("user", text)
             self.send_to_engine(text)
+
+
+    def scroll_chat(self, delta):
+        self.scroll_offset = max(0, self.scroll_offset + delta)
+
+    def history_prev(self):
+        if not self.history:
+            return
+        if self.hist_idx is None:
+            self.hist_idx = len(self.history) - 1
+        else:
+            self.hist_idx = max(0, self.hist_idx - 1)
+        self.editor.set(self.history[self.hist_idx])
+
+    def history_next(self):
+        if self.hist_idx is None:
+            return
+        self.hist_idx += 1
+        if self.hist_idx >= len(self.history):
+            self.hist_idx = None
+            self.editor.clear()
+        else:
+            self.editor.set(self.history[self.hist_idx])
 
     # ------------------------------------------------------------ input
     def _read_escape(self):
@@ -640,27 +677,40 @@ class OrcaUI:
                 self.palette_idx = max(0, self.palette_idx - 1)
             elif ed.is_multiline:
                 ed.move_up()
-            elif self.history:
-                if self.hist_idx is None:
-                    self.hist_idx = len(self.history) - 1
-                else:
-                    self.hist_idx = max(0, self.hist_idx - 1)
-                ed.set(self.history[self.hist_idx])
+            elif not ed.buf:
+                self.scroll_chat(3)
+            else:
+                self.history_prev()
         elif key == curses.KEY_DOWN:
             if palette:
                 self.palette_idx = min(len(palette) - 1, self.palette_idx + 1)
             elif ed.is_multiline:
                 ed.move_down()
-            elif self.hist_idx is not None:
-                self.hist_idx += 1
-                if self.hist_idx >= len(self.history):
-                    self.hist_idx = None
-                    ed.clear()
-                else:
-                    ed.set(self.history[self.hist_idx])
+            elif not ed.buf:
+                self.scroll_chat(-3)
+            else:
+                self.history_next()
+        elif key == curses.KEY_PPAGE:
+            self.scroll_chat(15)
+        elif key == curses.KEY_NPAGE:
+            self.scroll_chat(-15)
+        elif key == "\x10":      # Ctrl+P: history sebelumnya
+            self.history_prev()
+        elif key == "\x0e":      # Ctrl+N: history berikutnya
+            self.history_next()
+        elif key == curses.KEY_MOUSE:
+            try:
+                _id, _x, _y, _z, bstate = curses.getmouse()
+            except curses.error:
+                bstate = 0
+            if bstate & getattr(curses, "BUTTON4_PRESSED", 0):
+                self.scroll_chat(3)
+            elif bstate & getattr(curses, "BUTTON5_PRESSED", 0):
+                self.scroll_chat(-3)
         elif key == curses.KEY_RESIZE:
             pass
         elif isinstance(key, str) and key.isprintable():
+            self.scroll_offset = 0
             ed.insert(key)
             self.palette_idx = 0
 
@@ -685,6 +735,10 @@ def main(stdscr=None):
     def _main(scr):
         curses.curs_set(1)
         scr.keypad(True)
+        try:
+            curses.mousemask(curses.ALL_MOUSE_EVENTS)
+        except curses.error:
+            pass
         if curses.has_colors():
             curses.start_color()
             curses.use_default_colors()

@@ -32,7 +32,7 @@ kompatibel dengan OpenAI.
   .
 ```
 
-> **Status saat ini: v1.0.0 — versi kompleks.** Mesin agent,
+> **Status saat ini: v1.0.1 — versi kompleks.** Mesin agent,
 > `orca-setup` web localhost, tool bawaan, keamanan berlapis,
 > paste multi-baris, dan installer satu perintah sudah jadi.
 
@@ -104,7 +104,9 @@ untuk mengedit API key, base URL, dan model.
   tidak langsung terkirim, blok pesan membesar mengikuti isi.
   Hapus dengan Backspace/Delete, `Ctrl+W` hapus kata, `Ctrl+U`
   hapus sampai awal, `Ctrl+K` hapus sampai akhir, `Alt+Enter`
-  baris baru, Enter kirim.
+  baris baru, Enter kirim. Scroll layar (swipe/panah/PgUp/PgDn)
+  menggeser chat, bukan memanggil command lama; history pesan
+  dengan `Ctrl+P`/`Ctrl+N`.
 - **UI responsif untuk HP** — logo orca berwarna yang mengecil
   mengikuti layar, layout stabil saat font Termux
   diperbesar/diperkecil atau layar diputar, menu `/` yang bisa
